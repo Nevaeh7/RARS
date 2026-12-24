@@ -2,6 +2,7 @@
 
 import math
 from collections import defaultdict
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -231,8 +232,12 @@ def evaluate(
     device="cuda:0",
     limit_queries=0,
 ):
+    if str(device).startswith("cuda") and torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
     catalog = Catalog(directory, index_path)
-    tokenizer = AutoTokenizer.from_pretrained(checkpoint, use_fast=False)
+    use_fast = Path(checkpoint).is_dir() and not (Path(checkpoint) / "spiece.model").is_file()
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, use_fast=use_fast)
     model = load_retriever(checkpoint, device)
     if model.config.rars_index_sha256 != sha256(index_path):
         raise ValueError("Checkpoint was trained with a different SID index")
@@ -260,6 +265,11 @@ def evaluate(
         compatibility=compatibility,
     )
     queries = evaluation_queries(catalog, settings["query_protocol"])
+    rules = list(settings.get("rules", ["all_levels"]))
+    rule_weights = [
+        (name, 0.0 if name == "ar_only" else settings["compatibility_weight"])
+        for name in rules
+    ]
     rows = []
     for query, judgments in queries.items():
         targets = {}
@@ -272,7 +282,7 @@ def evaluate(
         if not targets:
             continue
         row = dict(query=query)
-        for name, weight in [("all_levels", settings["compatibility_weight"])]:
+        for name, weight in rule_weights:
             ranking = retriever.search(query, weight=weight)
             row[name] = dict(metrics=metrics(ranking, targets), ranking=ranking)
         rows.append(row)
@@ -285,7 +295,7 @@ def evaluate(
             metric: float(np.mean([r[name]["metrics"][metric] for r in rows]))
             for metric in rows[0][name]["metrics"]
         }
-        for name in ["all_levels"]
+        for name in rules
     }
     result = dict(
         queries=len(rows),

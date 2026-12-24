@@ -17,3 +17,4 @@ models/
 *.npz
 *.parquet
 *.zst
+README_zh-CN.md

@@ -8,7 +8,7 @@ RARS learns query-level relevance distributions over semantic identifier hierarc
 
 Use Python 3.10 or later (Python 3.12 tested) and a CUDA-enabled PyTorch installation for training.
 
-The training pipeline uses one GPU and one process. On a machine with multiple GPUs, set `CUDA_VISIBLE_DEVICES=0` before running the scripts.
+Stage 3 supports both single-GPU execution and multi-GPU DDP via `torchrun` (with a fixed global batch size of 512 across ranks). On a single GPU, set `CUDA_VISIBLE_DEVICES=0` before running the scripts.
 
 ```bash
 cd /path/to/RARS
@@ -57,13 +57,23 @@ Train RARS with T5-base for US and mT5-base for ES/JP, then evaluate the final c
 bash scripts/3_gr.sh
 ```
 
-The default run processes all three locales and five seeds sequentially. Model checkpoints, retrieval rankings, and Recall/NDCG metrics are saved to `artifacts/gr/`. Aggregated results are written to `artifacts/results.json`.
+The default run processes all three locales sequentially using the configured training seed (`2021` by default). Model checkpoints, retrieval rankings, and Recall/NDCG metrics are saved to `artifacts/gr/`. Aggregated results are written to `artifacts/results.json`.
 
 To run a single locale and seed:
 
 ```bash
-bash scripts/3_gr.sh --locales us --seeds 2020
+bash scripts/3_gr.sh --locales es --seeds 2021
 ```
+
+To train the autoregressive-tree (`RARS-AR`) or competing-tree (`RARS-AR++`) variants, or run across multiple GPUs with DDP:
+
+```bash
+torchrun --standalone --nproc_per_node=4 -m rars.cli gr --locales es --seeds 2021
+torchrun --standalone --nproc_per_node=4 -m rars.cli gr --locales es --seeds 2021 --objective rars_ar
+torchrun --standalone --nproc_per_node=4 -m rars.cli gr --locales es --seeds 2021 --objective rars_arpp
+```
+
+All training and evaluation commands (`rars`, `rars_ar`, and `rars_arpp`) evaluate with all-level retrieval scoring (`all_levels`, with prefix compatibility and lexical features enabled) by default. When `--objective rars_arpp` is invoked without `--init-ckpt`, it automatically reuses the matching `artifacts/gr/esci_<locale>/seed-<seed>/final` checkpoint if present (or trains `RARS-AR` first) and writes the competing-tree checkpoint to `artifacts/gr-arpp/`. Pass `--init-ckpt /path/to/final` to initialize from a custom checkpoint.
 
 To evaluate existing final checkpoints:
 
@@ -88,7 +98,7 @@ models/
 After data preparation and tokenization, run a short training and evaluation check:
 
 ```bash
-bash scripts/3_gr.sh --locales us es jp --seeds 2020 \
+bash scripts/3_gr.sh --locales us es jp --seeds 2021 \
   --max-steps 2 --limit-queries 4 --batch-size 2
 ```
 
@@ -96,4 +106,8 @@ bash scripts/3_gr.sh --locales us es jp --seeds 2020 \
 
 This project is released under the MIT License. The license text is provided in `LICENSE`.
 
-The latent retriever follows CaLIR. ESCI, ESCI-S, pretrained models, and third-party libraries retain their respective licenses.
+ESCI, ESCI-S, pretrained models, and third-party libraries retain their respective licenses.
+
+## Data and Acknowledgments
+
+The ESCI preprocessing and latent-reasoning retriever build on CaLIR / ReGEN, and the semantic-identifier tokenization pipeline builds on RQ-VAE and TIGER. ESCI data come from Amazon ESCI, the tasksource ESCI export, and ESCI-S. Model implementations use Hugging Face Transformers.

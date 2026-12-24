@@ -105,13 +105,15 @@ def project_documents(document_ids, paths, weights):
 
 
 def parent_weighted_kl(
-    logits, targets, weights, query_ids, legal, batch_size, negatives=32
+    logits, targets, weights, query_ids, legal, batch_size, negatives=32, temp=1.0
 ):
     if logits.shape != targets.shape or logits.shape != legal.shape or logits.ndim != 2:
         raise ValueError("tree tensor shape mismatch")
     if batch_size <= 0 or negatives < 0:
         raise ValueError("invalid tree loss settings")
     logits = logits.float()
+    if temp != 1.0:
+        logits = logits / float(temp)
     targets = targets.float()
     weights = weights.float()
     positive = targets > 0
@@ -131,6 +133,40 @@ def parent_weighted_kl(
     kl = (targets * targets.clamp_min(1e-30).log() - targets * safe).sum(-1)
     per_query = logits.new_zeros(batch_size).index_add(0, query_ids, weights * kl)
     return per_query.mean()
+
+
+def parent_weighted_kl_fast(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    weights: torch.Tensor,
+    legal: torch.Tensor,
+    batch_size: int,
+    negatives: int = 32,
+    temp: float = 1.0,
+) -> torch.Tensor:
+    """Zero-sync parent-mass-weighted conditional KL matching parent_weighted_kl."""
+    logits_f = logits.float()
+    if temp != 1.0:
+        logits_f = logits_f / float(temp)
+    targets_f = targets.float()
+    weights_f = weights.float()
+    positive = targets_f > 0.0
+
+    if negatives > 0:
+        k = min(int(negatives), logits_f.shape[-1])
+        scores, ids = (
+            logits_f.detach().masked_fill((~legal) | positive, -torch.inf).topk(k, dim=-1)
+        )
+        active = positive | torch.zeros_like(positive).scatter_(
+            1, ids, torch.isfinite(scores)
+        )
+    else:
+        active = legal | positive
+
+    logp = F.log_softmax(logits_f.masked_fill(~active, -torch.inf), dim=-1)
+    entropy = -(targets_f * targets_f.clamp_min(1e-30).log()).sum(dim=-1)
+    ce = -(targets_f * logp.masked_fill(~positive, 0.0)).sum(dim=-1)
+    return ((ce - entropy) * weights_f).sum() / float(batch_size)
 
 
 class ParentConditionedHead(nn.Module):

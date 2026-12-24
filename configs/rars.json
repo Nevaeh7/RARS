@@ -5,11 +5,7 @@
     "jp"
   ],
   "seeds": [
-    2020,
-    2021,
-    2022,
-    2023,
-    2024
+    2021
   ],
   "embedding_models": {
     "us": "google-bert/bert-base-uncased",
@@ -40,17 +36,149 @@
     "seed": 42
   },
   "gr": {
-    "epochs": 300,
+    "objective": "rars",
+    "split": "all",
+    "epochs": 260,
+    "epochs_by_locale": {
+      "us": 260,
+      "es": 140,
+      "jp": 140
+    },
     "batch_size": 512,
     "gradient_accumulation": 1,
     "learning_rate": 0.0005,
+    "min_lr_ratio": 0.0,
+    "warmup_ratio": 0.05,
+    "weight_decay": 0.02,
+    "max_grad_norm": 2.0,
+    "spike_rollback": true,
     "base_weight": 0.1,
-    "tree_weight": 0.5,
+    "tree_weight": 0.75,
+    "ar_tree_weight": 0.5,
     "tree_rank": 64,
     "sibling_negatives": 32,
-    "max_length": 512,
-    "validation_fraction": 0.1,
-    "bf16": true
+    "tree_temp": 1.0,
+    "leaf_grade_power": 0.35,
+    "tree_grade_power": 1.0,
+    "ar_leaf_weight": 1.0,
+    "ar_eos_weight": 0.0,
+    "alpha_cls": 0.3,
+    "cat_margin_weight": 0.25,
+    "beta_con": 0.05,
+    "leaf_label_smoothing": 0.02,
+    "neftune_alpha": 2.0,
+    "query_drop_prob": 0.08,
+    "catalog_weight": 0.35,
+    "catalog_final_ratio": 0.25,
+    "catalog_every": 2,
+    "catalog_batch_size": 192,
+    "catalog_batch_size_by_locale": {
+      "us": 512,
+      "es": 192,
+      "jp": 192
+    },
+    "catalog_label_smoothing": 0.05,
+    "ce_chunk_size": 640,
+    "ema_decay": 0.998,
+    "ema_every": 4,
+    "max_length": 128,
+    "validation_fraction": 0.0,
+    "num_workers": 4,
+    "bf16": true,
+    "rars_arpp": {
+      "epochs": 12,
+      "epochs_by_locale": {
+        "us": 14,
+        "es": 12,
+        "jp": 12
+      },
+      "batch_size": 20,
+      "gradient_accumulation": 2,
+      "learning_rate": 2.5e-05,
+      "enc_lr_mult": 1.0,
+      "cat_lr_mult": 0.25,
+      "ln_lr_mult": 0.5,
+      "min_lr_ratio": 0.05,
+      "warmup_ratio": 0.08,
+      "weight_decay": 0.01,
+      "max_grad_norm": 1.5,
+      "dropout": 0.0,
+      "query_drop_prob": 0.0,
+      "mine_beam": 100,
+      "mine_trie": "pred_plus_pos",
+      "category_width": 3,
+      "mine_eval_mode": true,
+      "include_eos": true,
+      "include_judged_neg": true,
+      "ctree_weight": 1.0,
+      "depth_weights": [
+        0.8,
+        1.2,
+        1.6,
+        2.6
+      ],
+      "temperatures": [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "grade_power": 1.0,
+      "leaf_grade_power": 2.6,
+      "pair_weight": 0.8,
+      "pair_margin": 0.5,
+      "pair_temp": 1.15,
+      "pair_dcg_lambda": true,
+      "margin_mse_weight": 0.35,
+      "margin_mse_scale": 0.55,
+      "i_neg_weight": 0.08,
+      "i_neg_div_ratio": 0.35,
+      "i_neg_temp": 2.0,
+      "i_neg_margin": 1.0,
+      "i_neg_div_margin": 0.5,
+      "i_same_cat_mult": 1.5,
+      "i_cat_margin_weight": 0.08,
+      "cat_kl_weight": 0.2,
+      "cat_con_weight": 0.05,
+      "cat_margin_weight": 0.2,
+      "cat_temperature": 0.1,
+      "online_self_teacher": true,
+      "pseudo_per_batch": 16,
+      "real_weight": 0.7,
+      "pseudo_weight": 0.75,
+      "pseudo_final_ratio": 0.4,
+      "pseudo_teacher_temp": 0.7,
+      "teacher_k_lex": 16,
+      "teacher_df_ratio": 0.22,
+      "teacher_comp_weight": 2.0,
+      "teacher_lex_weight": 4.0,
+      "teacher_depth_weights": [
+        0.6,
+        1.2,
+        1.6,
+        2.4
+      ],
+      "sib_weight": 0.9,
+      "sib_depth_weights": [
+        0.5,
+        1.0,
+        1.4,
+        2.2
+      ],
+      "sib_temp": 1.0,
+      "real_margin_mse": true,
+      "mask_real_i_sib": true,
+      "real_pos_sib_boost": 0.25,
+      "catalog_weight": 0.3,
+      "catalog_final_ratio": 0.15,
+      "catalog_every": 1,
+      "catalog_batch_size": 128,
+      "catalog_label_smoothing": 0.05,
+      "ema_decay": 0.996,
+      "ema_every": 1,
+      "grad_checkpoint": false,
+      "lm_chunk_size": 256
+    }
   },
   "retrieval": {
     "beam_size": 100,
@@ -59,6 +187,9 @@
     "lexical_features": 2,
     "lexical_weight": 0.25,
     "max_lexical_df_ratio": 0.02,
-    "query_protocol": "released"
+    "query_protocol": "released",
+    "rules": [
+      "all_levels"
+    ]
   }
 }

@@ -1,9 +1,11 @@
 """The three-stage RARS workflow."""
 
 import argparse
+import os
 from pathlib import Path
 
 import numpy as np
+import torch.distributed as dist
 
 from rars.common import read_json, write_json
 
@@ -32,7 +34,22 @@ def main():
         "--seeds",
         type=int,
         nargs="+",
-        help="Defaults to all five configured training seeds",
+        help="Defaults to the configured training seeds",
+    )
+    parser.add_argument(
+        "--objective",
+        choices=["rars", "rars_ar", "rars_arpp"],
+        help="Training objective override (defaults to config gr.objective)",
+    )
+    parser.add_argument(
+        "--init-ckpt",
+        type=Path,
+        help="Optional checkpoint directory for initializing --objective rars_arpp",
+    )
+    parser.add_argument(
+        "--scoring",
+        choices=["all_levels", "ar_only", "both"],
+        help="Retrieval scoring rule override (defaults to config retrieval.rules)",
     )
     parser.add_argument(
         "--max-steps",
@@ -49,7 +66,7 @@ def main():
     parser.add_argument(
         "--batch-size",
         type=int,
-        help="Explicit GR batch override; recorded in each run",
+        help="Explicit GR global batch override; recorded in each run",
     )
     parser.add_argument(
         "--evaluation-only",
@@ -106,68 +123,133 @@ def main():
                 seed=config["tokenization"]["seed"],
             )
         return
+    from rars.gr.arpp import train_arpp
     from rars.gr.retrieve import evaluate
     from rars.gr.train import train
 
+    rank = int(os.environ.get("RANK", "0"))
+    world = int(os.environ.get("WORLD_SIZE", "1"))
     settings = config["gr"].copy()
+    if "rars_arpp" in settings and isinstance(settings["rars_arpp"], dict):
+        settings["rars_arpp"] = dict(settings["rars_arpp"])
     if args.batch_size:
         settings["batch_size"] = args.batch_size
-    results = {}
-    for locale in args.locales:
-        dataset = "esci_" + locale
-        directory = args.work_dir / "data" / dataset
-        index = args.work_dir / "tokenization" / dataset / "index.json"
-        runs = []
-        for seed in args.seeds or config["seeds"]:
-            output = (
-                args.work_dir
-                / ("smoke-gr" if args.max_steps > 0 else "gr")
-                / dataset
-                / f"seed-{seed}"
-            )
-            if not args.evaluation_only:
-                train(
-                    directory,
-                    index,
-                    output,
-                    settings,
-                    source=source(config["backbones"][locale]),
-                    seed=seed,
-                    device=args.device,
-                    max_steps=args.max_steps,
-                    limit_queries=args.limit_queries,
-                )
-            runs.append(
-                evaluate(
-                    directory,
-                    index,
-                    output / "final",
-                    output,
-                    config["retrieval"],
-                    device=args.device,
-                    limit_queries=args.limit_queries,
-                )
-            )
-        results[locale] = {
-            rule: {
-                metric: {
-                    "mean": float(np.mean([r["metrics"][rule][metric] for r in runs])),
-                    "std": float(
-                        np.std([r["metrics"][rule][metric] for r in runs], ddof=1)
-                    )
-                    if len(runs) > 1
-                    else 0.0,
-                }
-                for metric in runs[0]["metrics"][rule]
-            }
-            for rule in ["all_levels"]
-        }
-    write_json(
-        args.work_dir
-        / ("smoke_results.json" if args.max_steps > 0 else "results.json"),
-        results,
+        if "rars_arpp" in settings:
+            settings["rars_arpp"]["batch_size"] = args.batch_size
+            settings["rars_arpp"]["gradient_accumulation"] = 1
+    if args.objective:
+        settings["objective"] = args.objective
+    objective = str(settings.get("objective", "rars"))
+    retrieval_cfg = dict(config["retrieval"])
+    if args.scoring == "both":
+        retrieval_cfg["rules"] = ["ar_only", "all_levels"]
+    elif args.scoring is not None:
+        retrieval_cfg["rules"] = [args.scoring]
+    rules = list(retrieval_cfg.get("rules", ["all_levels"]))
+    base_dir_name = "smoke-gr" if args.max_steps > 0 else "gr"
+    out_dir_name = (
+        ("smoke-gr-arpp" if args.max_steps > 0 else "gr-arpp")
+        if objective == "rars_arpp"
+        else base_dir_name
     )
-    print(results)
+    results = {}
+    try:
+        for locale in args.locales:
+            dataset = "esci_" + locale
+            directory = args.work_dir / "data" / dataset
+            index = args.work_dir / "tokenization" / dataset / "index.json"
+            runs = []
+            for seed in args.seeds or config["seeds"]:
+                output = args.work_dir / out_dir_name / dataset / f"seed-{seed}"
+                if not args.evaluation_only:
+                    if objective == "rars_arpp":
+                        init_ckpt = args.init_ckpt
+                        if init_ckpt is None:
+                            base_out = (
+                                args.work_dir / base_dir_name / dataset / f"seed-{seed}"
+                            )
+                            candidate_init = base_out / "final"
+                            if not (candidate_init / "config.json").is_file():
+                                base_settings = settings.copy()
+                                base_settings["objective"] = "rars_ar"
+                                train(
+                                    directory,
+                                    index,
+                                    base_out,
+                                    base_settings,
+                                    source=source(config["backbones"][locale]),
+                                    seed=seed,
+                                    device=args.device,
+                                    max_steps=args.max_steps,
+                                    limit_queries=args.limit_queries,
+                                )
+                            init_ckpt = candidate_init
+                        train_arpp(
+                            directory,
+                            index,
+                            output,
+                            settings,
+                            init_ckpt=init_ckpt,
+                            seed=seed,
+                            device=args.device,
+                            max_steps=args.max_steps,
+                            limit_queries=args.limit_queries,
+                        )
+                    else:
+                        train(
+                            directory,
+                            index,
+                            output,
+                            settings,
+                            source=source(config["backbones"][locale]),
+                            seed=seed,
+                            device=args.device,
+                            max_steps=args.max_steps,
+                            limit_queries=args.limit_queries,
+                        )
+                if rank == 0:
+                    runs.append(
+                        evaluate(
+                            directory,
+                            index,
+                            output / "final",
+                            output,
+                            retrieval_cfg,
+                            device=args.device,
+                            limit_queries=args.limit_queries,
+                        )
+                    )
+                if world > 1 and dist.is_initialized():
+                    dist.barrier()
+            if rank == 0:
+                results[locale] = {
+                    rule: {
+                        metric: {
+                            "mean": float(
+                                np.mean([r["metrics"][rule][metric] for r in runs])
+                            ),
+                            "std": float(
+                                np.std(
+                                    [r["metrics"][rule][metric] for r in runs], ddof=1
+                                )
+                            )
+                            if len(runs) > 1
+                            else 0.0,
+                        }
+                        for metric in runs[0]["metrics"][rule]
+                    }
+                    for rule in rules
+                }
+        if rank == 0:
+            write_json(
+                args.work_dir
+                / ("smoke_results.json" if args.max_steps > 0 else "results.json"),
+                results,
+            )
+            print(results)
+    finally:
+        if world > 1 and dist.is_initialized():
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
