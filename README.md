@@ -20,7 +20,9 @@ python -m pip install -e .
 
 ## Data Preparation
 
-Prepare local copies of the joined ESCI parquet files and the full ESCI-S product-category metadata. Arrange the input files as follows:
+[shuttie/esci-s](https://github.com/shuttie/esci-s) distributes the full ESCI-S product-category metadata as `esci.json.zst`. If the upstream S3 download link is unavailable, download `esci.json.zst` from our [Google Drive mirror](https://drive.google.com/file/d/1v5gqQkec-LhF89rj5Tg6ZNKqqm50gHY9/view?usp=drivesdk).
+
+Save the file as `raw/esci.json.zst` without extracting it. Place the joined ESCI Parquet files in `raw/esci/data/` as shown below:
 
 ```text
 raw/
