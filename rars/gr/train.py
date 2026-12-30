@@ -101,6 +101,13 @@ def _seed_everything(seed: int):
         torch.cuda.manual_seed_all(seed)
 
 
+def _locale_setting(settings: dict, locale: str, key: str, default):
+    by_loc = settings.get(f"{key}_by_locale") or {}
+    if locale in by_loc:
+        return by_loc[locale]
+    return settings.get(key, default)
+
+
 def train(
     directory,
     index_path,
@@ -108,6 +115,7 @@ def train(
     settings,
     *,
     source,
+    encoder_init_source=None,
     seed=42,
     device="cuda:0",
     max_steps=-1,
@@ -171,11 +179,29 @@ def train(
     use_bf16 = (not cpu) and bool(settings.get("bf16", True))
 
     catalog = Catalog(directory, index_path)
-    epochs_map = settings.get("epochs_by_locale") or {}
-    epochs = int(epochs_map.get(catalog.locale, settings["epochs"]))
-    cat_bs_map = settings.get("catalog_batch_size_by_locale") or {}
+    loc = catalog.locale
+    epochs = int(_locale_setting(settings, loc, "epochs", settings["epochs"]))
+    lr = float(_locale_setting(settings, loc, "learning_rate", settings["learning_rate"]))
+    encoder_lr_mult = float(_locale_setting(settings, loc, "encoder_lr_mult", 1.0))
+    cat_lr_mult = float(_locale_setting(settings, loc, "cat_lr_mult", 1.0))
+    embed_lr_mult = float(_locale_setting(settings, loc, "embed_lr_mult", 1.0))
+    head_lr_mult = float(_locale_setting(settings, loc, "head_lr_mult", 1.0))
+    leaf_grade_power = float(
+        _locale_setting(settings, loc, "leaf_grade_power", leaf_grade_power)
+    )
+    neftune_alpha = float(_locale_setting(settings, loc, "neftune_alpha", neftune_alpha))
+    query_drop_prob = float(
+        _locale_setting(settings, loc, "query_drop_prob", query_drop_prob)
+    )
+    catalog_weight = float(
+        _locale_setting(settings, loc, "catalog_weight", catalog_weight)
+    )
+    catalog_final_ratio = float(
+        _locale_setting(settings, loc, "catalog_final_ratio", catalog_final_ratio)
+    )
+    catalog_every = int(_locale_setting(settings, loc, "catalog_every", catalog_every))
     global_catalog_batch = int(
-        cat_bs_map.get(catalog.locale, settings.get("catalog_batch_size", 192))
+        _locale_setting(settings, loc, "catalog_batch_size", 192)
     )
     per_device_catalog_batch = max(1, global_catalog_batch // world)
     use_fast = Path(source).is_dir() and not (Path(source) / "spiece.model").is_file()
@@ -184,7 +210,13 @@ def train(
 
     # Initialize backbone identically across ranks before wrapping in DDP.
     _seed_everything(seed)
-    model = load_pretrained(source, tokenizer, catalog, settings)
+    model = load_pretrained(
+        source,
+        tokenizer,
+        catalog,
+        settings,
+        encoder_init_source=encoder_init_source,
+    )
     model.config.rars_category_mapping = catalog.category_names
     model.config.rars_index_sha256 = sha256(index_path)
     model.config.rars_dataset = catalog.dataset
@@ -242,18 +274,36 @@ def train(
         train_mod = raw_mod
 
     no_decay = ("bias", "layer_norm", "LayerNorm")
-    decay_p, nodecay_p = [], []
+    embed_names = ("shared.weight", "embed_tokens.weight")
+    untied = not bool(model.config.tie_word_embeddings)
+    grouped: dict[tuple[float, float], list[torch.nn.Parameter]] = {}
+    seen_ids: set[int] = set()
     for name, param in raw_mod.named_parameters():
-        if not param.requires_grad:
+        if not param.requires_grad or id(param) in seen_ids:
             continue
-        if any(nd in name for nd in no_decay) or param.ndim <= 1:
-            nodecay_p.append(param)
+        seen_ids.add(id(param))
+        is_nd = any(nd in name for nd in no_decay) or param.ndim <= 1
+        is_embed = any(en in name for en in embed_names)
+        if is_embed:
+            mult = embed_lr_mult
+            wd = 0.0 if (is_nd or embed_lr_mult != 1.0) else weight_decay
+        elif untied and "lm_head" in name:
+            mult = head_lr_mult
+            wd = 0.0 if is_nd else weight_decay
+        elif "category_heads" in name:
+            mult = cat_lr_mult
+            wd = 0.0 if is_nd else weight_decay
+        elif "base_model.encoder." in name:
+            mult = encoder_lr_mult
+            wd = 0.0 if is_nd else weight_decay
         else:
-            decay_p.append(param)
+            mult = 1.0
+            wd = 0.0 if is_nd else weight_decay
+        grouped.setdefault((mult, wd), []).append(param)
     optimizer = torch.optim.AdamW(
         [
-            {"params": decay_p, "weight_decay": weight_decay},
-            {"params": nodecay_p, "weight_decay": 0.0},
+            {"params": plist, "lr": lr * mult, "weight_decay": wd}
+            for (mult, wd), plist in grouped.items()
         ],
         lr=lr,
         betas=(0.9, 0.999),

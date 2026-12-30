@@ -75,6 +75,12 @@ torchrun --standalone --nproc_per_node=4 -m rars.cli gr --locales es --seeds 202
 torchrun --standalone --nproc_per_node=4 -m rars.cli gr --locales es --seeds 2021 --objective rars_arpp
 ```
 
+To run the full multi-stage `RARS-AR++` training pipeline across all three locales (US, ES, and JP) with self-distillation grounding:
+
+```bash
+torchrun --standalone --nproc_per_node=4 -m rars.cli gr --locales us es jp --seeds 2021 --objective rars_arpp
+```
+
 All training and evaluation commands (`rars`, `rars_ar`, and `rars_arpp`) evaluate with all-level retrieval scoring (`all_levels`, with prefix compatibility and lexical features enabled) by default. When `--objective rars_arpp` is invoked without `--init-ckpt`, it automatically reuses the matching `artifacts/gr/esci_<locale>/seed-<seed>/final` checkpoint if present (or trains `RARS-AR` first) and writes the competing-tree checkpoint to `artifacts/gr-arpp/`. Pass `--init-ckpt /path/to/final` to initialize from a custom checkpoint.
 
 To evaluate existing final checkpoints:
@@ -92,6 +98,7 @@ models/
 ├── google-bert/bert-base-uncased/
 ├── google-bert/bert-base-multilingual-cased/
 ├── google-t5/t5-base/
+├── sentence-transformers/sentence-t5-base/
 └── google/mt5-base/
 ```
 

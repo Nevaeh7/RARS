@@ -17,6 +17,9 @@
     "es": "google/mt5-base",
     "jp": "google/mt5-base"
   },
+  "encoder_init_models": {
+    "us": "sentence-transformers/sentence-t5-base"
+  },
   "embedding_batch_size": 64,
   "tokenization": {
     "epochs": 300,
@@ -38,15 +41,52 @@
   "gr": {
     "objective": "rars",
     "split": "all",
-    "epochs": 260,
+    "epochs": 220,
     "epochs_by_locale": {
-      "us": 260,
+      "us": 220,
       "es": 140,
       "jp": 140
     },
     "batch_size": 512,
     "gradient_accumulation": 1,
     "learning_rate": 0.0005,
+    "learning_rate_by_locale": {
+      "us": 0.00075,
+      "es": 0.0005,
+      "jp": 0.0005
+    },
+    "untie_lm_head_by_locale": {
+      "us": true
+    },
+    "encoder_lr_mult_by_locale": {
+      "us": 0.25,
+      "es": 1.0,
+      "jp": 1.0
+    },
+    "cat_lr_mult_by_locale": {
+      "us": 0.8,
+      "es": 1.0,
+      "jp": 1.0
+    },
+    "embed_lr_mult_by_locale": {
+      "us": 0.9,
+      "es": 1.0,
+      "jp": 1.0
+    },
+    "head_lr_mult_by_locale": {
+      "us": 3.5,
+      "es": 1.0,
+      "jp": 1.0
+    },
+    "enc_dropout_by_locale": {
+      "us": 0.16
+    },
+    "dec_dropout_by_locale": {
+      "us": 0.12
+    },
+    "cat_dropout_by_locale": {
+      "us": 0.22
+    },
     "min_lr_ratio": 0.0,
     "warmup_ratio": 0.05,
     "weight_decay": 0.02,
@@ -86,24 +126,190 @@
     "num_workers": 4,
     "bf16": true,
     "rars_arpp": {
+      "self_distill_rounds": 1,
+      "self_distill_rounds_by_locale": {
+        "us": 2,
+        "es": 1,
+        "jp": 1
+      },
+      "round1_cache_queries": 800000,
+      "cache_queries": 250000,
+      "cache_queries_by_locale": {
+        "us": 1200000,
+        "es": 250000,
+        "jp": 250000
+      },
+      "keep_cache": false,
+      "self_cache": {
+        "depth_weights": [
+          0.8,
+          1.0,
+          1.4,
+          2.4
+        ],
+        "beam_size": 48,
+        "batch_size": 96,
+        "top_k_keep": 24,
+        "score_temp": 1.0
+      },
+      "grounding": {
+        "enabled": true,
+        "epochs": 12,
+        "epochs_by_locale": {
+          "us": 20,
+          "es": 12,
+          "jp": 12
+        },
+        "steps_per_epoch": 300,
+        "steps_per_epoch_by_locale": {
+          "us": 550,
+          "es": 300,
+          "jp": 300
+        },
+        "batch_size": 640,
+        "max_per_device_batch": 160,
+        "k_pos": 2,
+        "learning_rate": 7.5e-05,
+        "cat_lr_mult": 0.85,
+        "min_lr_ratio": 0.06,
+        "warmup_ratio": 0.08,
+        "weight_decay": 0.01,
+        "max_grad_norm": 1.0,
+        "catalog_ratio": 0.25,
+        "real_ratio": 0.16,
+        "catalog_prior_power": 0.15,
+        "pseudo_mass_power": 2.8,
+        "top1_weight": 6.0,
+        "anchor_top1": true,
+        "dropout": 0.0,
+        "query_drop_prob": 0.0,
+        "cat_kl_weight": 0.45,
+        "cat_margin_weight": 0.45,
+        "cat_con_weight": 0.1,
+        "ema_decay": 0.996
+      },
+      "round1_overrides": {
+        "epochs": 12,
+        "learning_rate": 3.2e-05,
+        "enc_lr_mult": 0.65,
+        "cat_lr_mult": 0.35,
+        "warmup_ratio": 0.1,
+        "weight_decay": 0.05,
+        "opt_steps_per_epoch": 250,
+        "pseudo_per_batch": 64,
+        "real_weight": 1.1,
+        "pseudo_weight": 0.55,
+        "pseudo_final_ratio": 0.18,
+        "depth_weights": [
+          0.8,
+          1.0,
+          1.6,
+          3.2
+        ],
+        "temperatures": [
+          1.1,
+          1.5,
+          1.9,
+          1.8
+        ],
+        "grade_power": 0.65,
+        "leaf_grade_power": 1.25,
+        "pair_weight": 2.0,
+        "pair_margin": 0.8,
+        "pair_temp": 1.0,
+        "margin_mse_weight": 0.4,
+        "i_neg_weight": 0.45,
+        "i_cat_margin_weight": 0.22,
+        "cat_kl_weight": 0.22,
+        "cat_con_weight": 0.08,
+        "teacher_depth_weights": [
+          0.8,
+          1.0,
+          1.4,
+          2.4
+        ],
+        "sib_weight": 1.4,
+        "sib_depth_weights": [
+          0.5,
+          1.2,
+          2.0,
+          3.0
+        ],
+        "sib_temp": 0.8,
+        "real_margin_mse": false,
+        "real_pos_sib_boost": 0.42,
+        "pseudo_teacher_temp": 0.55,
+        "catalog_weight": 0.18,
+        "catalog_final_ratio": 0.1,
+        "dropout": 0.12,
+        "query_drop_prob": 0.12,
+        "save_ema": true
+      },
       "epochs": 12,
       "epochs_by_locale": {
-        "us": 14,
+        "us": 10,
         "es": 12,
         "jp": 12
       },
+      "opt_steps_per_epoch": 0,
+      "opt_steps_per_epoch_by_locale": {
+        "us": 250,
+        "es": 0,
+        "jp": 0
+      },
       "batch_size": 20,
+      "batch_size_by_locale": {
+        "us": 32,
+        "es": 20,
+        "jp": 20
+      },
+      "max_per_device_batch": 8,
       "gradient_accumulation": 2,
       "learning_rate": 2.5e-05,
+      "learning_rate_by_locale": {
+        "us": 3.8e-05,
+        "es": 2.5e-05,
+        "jp": 2.5e-05
+      },
       "enc_lr_mult": 1.0,
+      "enc_lr_mult_by_locale": {
+        "us": 0.7,
+        "es": 1.0,
+        "jp": 1.0
+      },
       "cat_lr_mult": 0.25,
+      "cat_lr_mult_by_locale": {
+        "us": 0.3,
+        "es": 0.25,
+        "jp": 0.25
+      },
       "ln_lr_mult": 0.5,
       "min_lr_ratio": 0.05,
+      "min_lr_ratio_by_locale": {
+        "us": 0.04,
+        "es": 0.05,
+        "jp": 0.05
+      },
       "warmup_ratio": 0.08,
       "weight_decay": 0.01,
+      "weight_decay_by_locale": {
+        "us": 0.02,
+        "es": 0.01,
+        "jp": 0.01
+      },
       "max_grad_norm": 1.5,
       "dropout": 0.0,
+      "dropout_by_locale": {
+        "us": 0.06,
+        "es": 0.0,
+        "jp": 0.0
+      },
       "query_drop_prob": 0.0,
+      "query_drop_prob_by_locale": {
+        "us": 0.08,
+        "es": 0.0,
+        "jp": 0.0
+      },
       "mine_beam": 100,
       "mine_trie": "pred_plus_pos",
       "category_width": 3,
@@ -117,6 +323,26 @@
         1.6,
         2.6
       ],
+      "depth_weights_by_locale": {
+        "us": [
+          0.8,
+          1.0,
+          1.4,
+          2.4
+        ],
+        "es": [
+          0.8,
+          1.2,
+          1.6,
+          2.6
+        ],
+        "jp": [
+          0.8,
+          1.2,
+          1.6,
+          2.6
+        ]
+      },
       "temperatures": [
         1.0,
         1.0,
@@ -126,56 +352,215 @@
       "grade_power": 1.0,
       "leaf_grade_power": 2.6,
       "pair_weight": 0.8,
+      "pair_weight_by_locale": {
+        "us": 1.2,
+        "es": 0.8,
+        "jp": 0.8
+      },
       "pair_margin": 0.5,
       "pair_temp": 1.15,
+      "pair_temp_by_locale": {
+        "us": 1.2,
+        "es": 1.15,
+        "jp": 1.15
+      },
       "pair_dcg_lambda": true,
       "margin_mse_weight": 0.35,
+      "margin_mse_weight_by_locale": {
+        "us": 0.45,
+        "es": 0.35,
+        "jp": 0.35
+      },
       "margin_mse_scale": 0.55,
       "i_neg_weight": 0.08,
+      "i_neg_weight_by_locale": {
+        "us": 0.3,
+        "es": 0.08,
+        "jp": 0.08
+      },
       "i_neg_div_ratio": 0.35,
       "i_neg_temp": 2.0,
       "i_neg_margin": 1.0,
       "i_neg_div_margin": 0.5,
       "i_same_cat_mult": 1.5,
       "i_cat_margin_weight": 0.08,
+      "i_cat_margin_weight_by_locale": {
+        "us": 0.15,
+        "es": 0.08,
+        "jp": 0.08
+      },
       "cat_kl_weight": 0.2,
+      "cat_kl_weight_by_locale": {
+        "us": 0.25,
+        "es": 0.2,
+        "jp": 0.2
+      },
       "cat_con_weight": 0.05,
+      "cat_con_weight_by_locale": {
+        "us": 0.1,
+        "es": 0.05,
+        "jp": 0.05
+      },
       "cat_margin_weight": 0.2,
+      "cat_margin_weight_by_locale": {
+        "us": 0.15,
+        "es": 0.2,
+        "jp": 0.2
+      },
       "cat_temperature": 0.1,
       "online_self_teacher": true,
-      "pseudo_per_batch": 16,
+      "pseudo_per_batch": 32,
+      "pseudo_per_batch_by_locale": {
+        "us": 72,
+        "es": 32,
+        "jp": 32
+      },
+      "max_per_device_pseudo": 18,
       "real_weight": 0.7,
+      "real_weight_by_locale": {
+        "us": 0.85,
+        "es": 0.7,
+        "jp": 0.7
+      },
       "pseudo_weight": 0.75,
+      "pseudo_weight_by_locale": {
+        "us": 0.7,
+        "es": 0.75,
+        "jp": 0.75
+      },
       "pseudo_final_ratio": 0.4,
+      "pseudo_final_ratio_by_locale": {
+        "us": 0.35,
+        "es": 0.4,
+        "jp": 0.4
+      },
       "pseudo_teacher_temp": 0.7,
+      "pseudo_teacher_temp_by_locale": {
+        "us": 0.75,
+        "es": 0.7,
+        "jp": 0.7
+      },
+      "slt_neg_gap": 4.0,
       "teacher_k_lex": 16,
-      "teacher_df_ratio": 0.22,
+      "teacher_k_lex_by_locale": {
+        "us": 10,
+        "es": 16,
+        "jp": 16
+      },
+      "teacher_df_ratio": 0.18,
+      "teacher_df_ratio_by_locale": {
+        "us": 0.04,
+        "es": 0.18,
+        "jp": 0.18
+      },
       "teacher_comp_weight": 2.0,
-      "teacher_lex_weight": 4.0,
+      "teacher_comp_weight_by_locale": {
+        "us": 1.85,
+        "es": 2.0,
+        "jp": 2.0
+      },
+      "teacher_lex_weight": 3.5,
+      "teacher_lex_weight_by_locale": {
+        "us": 2.2,
+        "es": 3.5,
+        "jp": 3.5
+      },
       "teacher_depth_weights": [
         0.6,
         1.2,
         1.6,
         2.4
       ],
+      "teacher_depth_weights_by_locale": {
+        "us": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "es": [
+          0.6,
+          1.2,
+          1.6,
+          2.4
+        ],
+        "jp": [
+          0.6,
+          1.2,
+          1.6,
+          2.4
+        ]
+      },
       "sib_weight": 0.9,
+      "sib_weight_by_locale": {
+        "us": 1.35,
+        "es": 0.9,
+        "jp": 0.9
+      },
       "sib_depth_weights": [
         0.5,
         1.0,
         1.4,
         2.2
       ],
+      "sib_depth_weights_by_locale": {
+        "us": [
+          0.6,
+          1.2,
+          1.8,
+          2.4
+        ],
+        "es": [
+          0.5,
+          1.0,
+          1.4,
+          2.2
+        ],
+        "jp": [
+          0.5,
+          1.0,
+          1.4,
+          2.2
+        ]
+      },
       "sib_temp": 1.0,
+      "sib_temp_by_locale": {
+        "us": 0.9,
+        "es": 1.0,
+        "jp": 1.0
+      },
+      "sib_max_parents": 96,
       "real_margin_mse": true,
+      "real_margin_mse_by_locale": {
+        "us": false,
+        "es": true,
+        "jp": true
+      },
       "mask_real_i_sib": true,
       "real_pos_sib_boost": 0.25,
+      "real_pos_sib_boost_by_locale": {
+        "us": 0.32,
+        "es": 0.25,
+        "jp": 0.25
+      },
       "catalog_weight": 0.3,
+      "catalog_weight_by_locale": {
+        "us": 0.25,
+        "es": 0.3,
+        "jp": 0.3
+      },
       "catalog_final_ratio": 0.15,
       "catalog_every": 1,
       "catalog_batch_size": 128,
       "catalog_label_smoothing": 0.05,
       "ema_decay": 0.996,
       "ema_every": 1,
+      "save_ema": true,
+      "save_ema_by_locale": {
+        "us": false,
+        "es": true,
+        "jp": true
+      },
       "grad_checkpoint": false,
       "lm_chunk_size": 256
     }

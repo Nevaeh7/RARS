@@ -84,6 +84,11 @@ def main():
     def source(model_id):
         return str(args.model_root / model_id) if args.model_root else model_id
 
+    def encoder_init_source(locale):
+        enc_map = config.get("encoder_init_models") or {}
+        model_id = enc_map.get(locale)
+        return source(model_id) if model_id else None
+
     if args.stage == "data":
         if args.hf_data_dir is None or args.esci_s_json_zst is None:
             parser.error("data requires --hf-data-dir and --esci-s-json-zst")
@@ -178,6 +183,7 @@ def main():
                                     base_out,
                                     base_settings,
                                     source=source(config["backbones"][locale]),
+                                    encoder_init_source=encoder_init_source(locale),
                                     seed=seed,
                                     device=args.device,
                                     max_steps=args.max_steps,
@@ -202,6 +208,7 @@ def main():
                             output,
                             settings,
                             source=source(config["backbones"][locale]),
+                            encoder_init_source=encoder_init_source(locale),
                             seed=seed,
                             device=args.device,
                             max_steps=args.max_steps,

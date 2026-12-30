@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
+import pickle
 import random
 import time
 from collections import defaultdict
@@ -22,7 +23,6 @@ from transformers.cache_utils import DynamicCache, EncoderDecoderCache
 from rars.common import fresh_directory, read_json, sha256, write_json
 
 from .backbone import exact_chunked_ce, sharded_contrastive_loss
-from .compatibility import LexicalCatalog
 from .data import (
     PROMPT,
     Catalog,
@@ -31,8 +31,13 @@ from .data import (
     is_validation,
     synthesize_catalog_text,
 )
+from .grounding import (
+    FastPrefixCompatibility,
+    build_self_distill_cache,
+    lookup_sparse_bias,
+    run_deep_grounding,
+)
 from .model import model_class
-from .prefix import aggregate_prefix_feasibility, build_prefix_assignments
 
 
 class FastTrie:
@@ -774,8 +779,8 @@ class OnlineSelfTeacher:
         self.mask_real_i_sib = bool(mask_real_i_sib)
         self.real_pos_sib_boost = float(real_pos_sib_boost)
 
-        self.compat = LexicalCatalog(
-            str(catalog.directory / f"{catalog.dataset}.item.json"),
+        self.compat = FastPrefixCompatibility(
+            catalog,
             max_lexical_features=int(k_lex),
             lexical_weight=float(lexical_weight),
             max_lexical_df_ratio=float(df_ratio),
@@ -783,17 +788,11 @@ class OnlineSelfTeacher:
             enable_measurements=True,
             enable_negation=False,
         )
-        self.assignments = build_prefix_assignments(catalog.codes)
+        self.assignments = self.compat.assignments
         self._trie_row_cache: dict[tuple[int, tuple[int, ...]], tuple[np.ndarray, np.ndarray]] = {}
 
-    def _prefix_scores(self, query: str) -> list[np.ndarray] | None:
-        constraints = self.compat.compile(query)
-        if constraints.count == 0:
-            return None
-        item_scores = self.compat.item_scores(constraints)
-        if not np.any(item_scores):
-            return None
-        return aggregate_prefix_feasibility(item_scores, self.assignments)
+    def _prefix_scores(self, query: str):
+        return self.compat.prefix_scores_for_query(query)
 
     def _children_rows(self, depth: int, prefix: tuple[int, ...]):
         key = (depth, prefix)
@@ -1012,11 +1011,11 @@ class OnlineSelfTeacher:
                     if w_d == 0.0:
                         continue
                     k2r_d = self.assignments[d].key_to_row
-                    sc_d = psc[d]
-                    for i_l, u in enumerate(leaves):
-                        row = k2r_d.get(u if d == 3 else u[: d + 1], -1)
-                        if row >= 0:
-                            teacher_scores[i_l] += w_d * float(sc_d[row])
+                    rows_d = np.asarray(
+                        [k2r_d.get(u if d == 3 else u[: d + 1], -1) for u in leaves],
+                        dtype=np.int64,
+                    )
+                    teacher_scores += w_d * lookup_sparse_bias(psc, d, rows_d)
             if is_pseudo:
                 t["leaf_teacher_scores"] = teacher_scores.tolist()
                 ex = np.exp((teacher_scores - teacher_scores.max()) / tau)
@@ -1084,17 +1083,14 @@ class OnlineSelfTeacher:
                 rinfo = real_prefix_info.get(b)
                 pos_g_d = rinfo[0][d] if rinfo is not None else None
                 pure_neg_d = rinfo[1][d] if rinfo is not None else None
-                sc_d = psc[d]
 
                 for pref, m_val in cand_iter:
                     ch_arr, rows_arr = self._children_rows(d, pref)
                     if ch_arr is None or ch_arr.size < 2:
                         continue
-                    b_vals = np.where(
-                        rows_arr >= 0,
-                        w_bias_d * sc_d[np.maximum(rows_arr, 0)],
-                        0.0,
-                    ).astype(np.float32)
+                    b_vals = (w_bias_d * lookup_sparse_bias(psc, d, rows_arr)).astype(
+                        np.float32
+                    )
                     i_codes = None
                     if rinfo is not None:
                         if self.mask_real_i_sib and pure_neg_d:
@@ -1876,6 +1872,12 @@ class RARSARPPTrainingModule(nn.Module):
             leaf_grade_power=float(cfg.get("leaf_grade_power", 2.6)),
             include_judged_neg=bool(cfg.get("include_judged_neg", True)),
         )
+        populate_cached_teacher_signals(
+            batch_records,
+            trees,
+            pseudo_teacher_temp=float(cfg.get("pseudo_teacher_temp", 0.75)),
+            slt_neg_gap=float(cfg.get("slt_neg_gap", 4.0)),
+        )
 
         packed_h = tree_packed_decoder_forward(
             self.base_model,
@@ -2023,71 +2025,185 @@ def _load_checkpoint_tokenizer(ckpt_dir: Path):
     return AutoTokenizer.from_pretrained(str(ckpt_dir), use_fast=use_fast)
 
 
-def train_arpp(
-    directory,
-    index_path,
-    output,
-    settings,
+def populate_cached_teacher_signals(
+    batch_records: list[dict],
+    trees: list[dict],
     *,
-    init_ckpt,
-    seed: int = 42,
-    device: str = "cuda:0",
-    max_steps: int = -1,
-    limit_queries: int = 0,
-):
-    """Train RARS-AR++ initialized from a RARS or RARS-AR checkpoint."""
-    from .train import ModelEMA, _distributed_context, _move_batch, _seed_everything
+    pseudo_teacher_temp: float = 0.75,
+    slt_neg_gap: float = 4.0,
+) -> None:
+    """Populate 4-depth target masses and leaf ranking scores from cached self-teacher scores."""
+    tau = max(float(pseudo_teacher_temp), 0.15)
+    gap = max(float(slt_neg_gap), 3.0)
+    for rec, t in zip(batch_records, trees):
+        if not rec.get("_is_pseudo", False):
+            continue
+        slt_scores = rec.get("slt_scores")
+        if not slt_scores:
+            continue
+        pos_sids = rec["pos_sids"]
+        if len(slt_scores) != len(pos_sids):
+            continue
+        smap = {s: float(sc) for s, sc in zip(pos_sids, slt_scores)}
+        min_s = min(smap.values())
+        neg_s = min_s - gap
+        leaves = t["levels"][3]
+        t["leaf_teacher_scores"] = [smap.get(p, neg_s) for p in leaves]
+        pos_vals = np.array([smap[s] for s in pos_sids], dtype=np.float64)
+        pos_vals = (pos_vals - pos_vals.max()) / tau
+        ex = np.exp(pos_vals)
+        ex = ex / max(float(ex.sum()), 1e-12)
+        pm = [defaultdict(float) for _ in range(4)]
+        for s, w in zip(pos_sids, ex):
+            wf = float(w)
+            pm[0][(s[0],)] += wf
+            pm[1][(s[0], s[1])] += wf
+            pm[2][(s[0], s[1], s[2])] += wf
+            pm[3][s] += wf
+        for d in range(4):
+            raw_m = [float(pm[d].get(pref, 0.0)) for pref in t["levels"][d]]
+            sm = sum(raw_m)
+            if sm > 1e-12:
+                t["level_target_mass"][d] = [x / sm for x in raw_m]
 
-    rank, world, local_rank, dev = _distributed_context(device)
+
+class CachedRecordSampler:
+    """Deterministic multi-rank infinite sampler over cached pseudo-query records."""
+
+    def __init__(
+        self,
+        records: list[dict],
+        *,
+        rank: int = 0,
+        world: int = 1,
+        per_device_batch: int = 18,
+        seed: int = 307,
+    ):
+        self.records = records
+        self.n = len(records)
+        self.rank = int(rank)
+        self.world = int(world)
+        self.batch_size = max(1, int(per_device_batch))
+        self.global_batch = self.batch_size * self.world
+        self.seed = int(seed)
+        self.epoch = 0
+        self.pos = 0
+        self._reshuffle()
+
+    def _reshuffle(self):
+        rng = random.Random(self.seed + 7919 * self.epoch)
+        self.perm = list(range(self.n))
+        rng.shuffle(self.perm)
+        while len(self.perm) < self.global_batch:
+            self.perm.extend(self.perm[: self.global_batch - len(self.perm)])
+        self.n_usable = (len(self.perm) // self.global_batch) * self.global_batch
+        self.pos = 0
+        self.epoch += 1
+
+    def next_batch(self) -> list[dict]:
+        if self.pos + self.global_batch > self.n_usable:
+            self._reshuffle()
+        start = self.pos + self.rank * self.batch_size
+        self.pos += self.global_batch
+        return [
+            self.records[i] for i in self.perm[start : start + self.batch_size]
+        ]
+
+
+def _resolve_arpp_locale_cfg(arpp_cfg: dict, locale: str) -> dict:
+    """Resolve any `<key>_by_locale` overrides into a flat stage config dictionary."""
+    resolved = {}
+    for key, val in arpp_cfg.items():
+        if key.endswith("_by_locale"):
+            continue
+        if isinstance(val, dict):
+            resolved[key] = dict(val)
+        elif isinstance(val, list):
+            resolved[key] = list(val)
+        else:
+            resolved[key] = val
+    for key, val in arpp_cfg.items():
+        if key.endswith("_by_locale") and isinstance(val, dict) and locale in val:
+            base_key = key[: -len("_by_locale")]
+            override = val[locale]
+            if isinstance(override, dict) and isinstance(resolved.get(base_key), dict):
+                merged = dict(resolved[base_key])
+                merged.update(override)
+                resolved[base_key] = merged
+            else:
+                resolved[base_key] = override
+    return resolved
+
+
+def _run_arpp_stage(
+    catalog: Catalog,
+    trie_index: CategoryTrieIndex,
+    records: list[dict],
+    cat_items: list,
+    index_path: Path,
+    stage_output: Path,
+    settings: dict,
+    cfg: dict,
+    *,
+    init_ckpt: Path,
+    ref_ckpt: Path | None,
+    pseudo_records: list[dict] | None,
+    seed: int,
+    max_steps: int,
+    rank: int,
+    world: int,
+    local_rank: int,
+    dev: torch.device,
+) -> dict | None:
+    """Execute one competing-tree RARS-AR++ training stage."""
+    from .train import ModelEMA, _move_batch, _seed_everything
+
     cpu = dev.type == "cpu"
-
+    use_bf16 = (not cpu) and bool(settings.get("bf16", True))
     if not cpu:
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
-
-    output = Path(output)
-    if rank == 0:
-        output = fresh_directory(output)
-    if world > 1:
-        dist.barrier()
-
     _seed_everything(seed + rank)
 
-    arpp_cfg = dict(settings.get("rars_arpp") or {})
-    split = str(settings.get("split", "all"))
-    validation_fraction = float(settings.get("validation_fraction", 0.0))
-    use_bf16 = (not cpu) and bool(settings.get("bf16", True))
-
-    catalog = Catalog(directory, index_path)
-    trie_index = CategoryTrieIndex(catalog)
-
-    epochs_map = arpp_cfg.get("epochs_by_locale") or {}
-    epochs = int(epochs_map.get(catalog.locale, arpp_cfg.get("epochs", 12)))
-    global_batch = int(arpp_cfg.get("batch_size", 20))
-    grad_accum = int(arpp_cfg.get("gradient_accumulation", 2))
+    if max_steps > 0 and cpu:
+        cfg = dict(cfg)
+        cfg["mine_beam"] = min(int(cfg.get("mine_beam", 100)), 4)
+    epochs = int(cfg.get("epochs", 12))
+    global_batch = int(cfg.get("batch_size", 20))
+    grad_accum = int(cfg.get("gradient_accumulation", 2))
+    max_per_dev = int(cfg.get("max_per_device_batch", 8))
     per_device_batch = max(1, global_batch // world)
-    lr = float(arpp_cfg.get("learning_rate", 2.5e-5))
-    enc_lr_mult = float(arpp_cfg.get("enc_lr_mult", 1.0))
-    cat_lr_mult = float(arpp_cfg.get("cat_lr_mult", 0.25))
-    ln_lr_mult = float(arpp_cfg.get("ln_lr_mult", 0.5))
-    min_lr_ratio = float(arpp_cfg.get("min_lr_ratio", 0.05))
-    warmup_ratio = float(arpp_cfg.get("warmup_ratio", 0.08))
-    weight_decay = float(arpp_cfg.get("weight_decay", 0.01))
-    max_grad_norm = float(arpp_cfg.get("max_grad_norm", 1.5))
-    dropout_rate = float(arpp_cfg.get("dropout", 0.0))
-    pseudo_per_batch = int(arpp_cfg.get("pseudo_per_batch", 16))
-    real_weight = float(arpp_cfg.get("real_weight", 0.70))
-    pseudo_weight = float(arpp_cfg.get("pseudo_weight", 0.75))
-    pseudo_final_ratio = float(arpp_cfg.get("pseudo_final_ratio", 0.40))
-    catalog_weight = float(arpp_cfg.get("catalog_weight", 0.30))
-    catalog_final_ratio = float(arpp_cfg.get("catalog_final_ratio", 0.15))
-    catalog_every = int(arpp_cfg.get("catalog_every", 1))
-    global_catalog_batch = int(arpp_cfg.get("catalog_batch_size", 128))
+    eff_grad_accum = grad_accum
+    if max_steps <= 0 and per_device_batch > max_per_dev:
+        split_factor = math.ceil(per_device_batch / max_per_dev)
+        per_device_batch = max(1, per_device_batch // split_factor)
+        eff_grad_accum = grad_accum * split_factor
+
+    lr = float(cfg.get("learning_rate", 2.5e-5))
+    enc_lr_mult = float(cfg.get("enc_lr_mult", 1.0))
+    cat_lr_mult = float(cfg.get("cat_lr_mult", 0.25))
+    ln_lr_mult = float(cfg.get("ln_lr_mult", 0.5))
+    min_lr_ratio = float(cfg.get("min_lr_ratio", 0.05))
+    warmup_ratio = float(cfg.get("warmup_ratio", 0.08))
+    weight_decay = float(cfg.get("weight_decay", 0.01))
+    max_grad_norm = float(cfg.get("max_grad_norm", 1.5))
+    dropout_rate = float(cfg.get("dropout", 0.0))
+    pseudo_per_batch = int(cfg.get("pseudo_per_batch", 16))
+    max_per_dev_pseudo = int(cfg.get("max_per_device_pseudo", 18))
+    real_weight = float(cfg.get("real_weight", 0.70))
+    pseudo_weight = float(cfg.get("pseudo_weight", 0.75))
+    pseudo_final_ratio = float(cfg.get("pseudo_final_ratio", 0.40))
+    catalog_weight = float(cfg.get("catalog_weight", 0.30))
+    catalog_final_ratio = float(cfg.get("catalog_final_ratio", 0.15))
+    catalog_every = int(cfg.get("catalog_every", 1))
+    global_catalog_batch = int(cfg.get("catalog_batch_size", 128))
     per_device_catalog_batch = max(1, global_catalog_batch // world)
-    ema_decay = float(arpp_cfg.get("ema_decay", 0.996))
-    ema_every = int(arpp_cfg.get("ema_every", 1))
+    ema_decay = float(cfg.get("ema_decay", 0.996))
+    ema_every = int(cfg.get("ema_every", 1))
+    save_ema = bool(cfg.get("save_ema", True))
     max_length = int(settings.get("max_length", 128))
-    query_drop_prob = float(arpp_cfg.get("query_drop_prob", 0.0))
+    query_drop_prob = float(cfg.get("query_drop_prob", 0.0))
+    opt_steps_per_ep_cap = int(cfg.get("opt_steps_per_epoch", 0))
 
     init_ckpt = Path(init_ckpt)
     if not (init_ckpt / "config.json").is_file():
@@ -2111,39 +2227,36 @@ def train_arpp(
     sid_table_cpu = sid_table.cpu().numpy()
     eos_id = int(tokenizer.eos_token_id)
 
-    records = load_arpp_records(
-        catalog,
-        split=split,
-        validation_fraction=validation_fraction,
-        limit_queries=limit_queries,
-    )
-
     self_teacher = None
-    if bool(arpp_cfg.get("online_self_teacher", True)):
-        ref_model = copy.deepcopy(model).to(dev).eval()
+    if bool(cfg.get("online_self_teacher", True)):
+        if ref_ckpt is not None and Path(ref_ckpt) != init_ckpt:
+            ref_model = _load_init_model(Path(ref_ckpt), dev).eval()
+        else:
+            ref_model = copy.deepcopy(model).to(dev).eval()
         self_teacher = OnlineSelfTeacher(
             ref_model,
             catalog,
             trie_index,
             sid_table,
             sid_table_cpu,
-            k_lex=int(arpp_cfg.get("teacher_k_lex", 16)),
-            df_ratio=float(arpp_cfg.get("teacher_df_ratio", 0.22)),
-            comp_weight=float(arpp_cfg.get("teacher_comp_weight", 2.0)),
-            lexical_weight=float(arpp_cfg.get("teacher_lex_weight", 4.0)),
+            k_lex=int(cfg.get("teacher_k_lex", 16)),
+            df_ratio=float(cfg.get("teacher_df_ratio", 0.22)),
+            comp_weight=float(cfg.get("teacher_comp_weight", 2.0)),
+            lexical_weight=float(cfg.get("teacher_lex_weight", 4.0)),
             teacher_depth_weights=tuple(
-                arpp_cfg.get("teacher_depth_weights", (0.6, 1.2, 1.6, 2.4))
+                cfg.get("teacher_depth_weights", (0.6, 1.2, 1.6, 2.4))
             ),
-            sib_weight=float(arpp_cfg.get("sib_weight", 0.9)),
+            sib_weight=float(cfg.get("sib_weight", 0.9)),
             sib_depth_weights=tuple(
-                arpp_cfg.get("sib_depth_weights", (0.5, 1.0, 1.4, 2.2))
+                cfg.get("sib_depth_weights", (0.5, 1.0, 1.4, 2.2))
             ),
-            sib_temp=float(arpp_cfg.get("sib_temp", 1.0)),
-            pseudo_teacher_temp=float(arpp_cfg.get("pseudo_teacher_temp", 0.70)),
-            lm_chunk=int(arpp_cfg.get("lm_chunk_size", 256)),
-            real_margin_mse=bool(arpp_cfg.get("real_margin_mse", True)),
-            mask_real_i_sib=bool(arpp_cfg.get("mask_real_i_sib", True)),
-            real_pos_sib_boost=float(arpp_cfg.get("real_pos_sib_boost", 0.25)),
+            sib_temp=float(cfg.get("sib_temp", 1.0)),
+            pseudo_teacher_temp=float(cfg.get("pseudo_teacher_temp", 0.70)),
+            lm_chunk=int(cfg.get("lm_chunk_size", 256)),
+            max_parents_per_q=int(cfg.get("sib_max_parents", 96)),
+            real_margin_mse=bool(cfg.get("real_margin_mse", True)),
+            mask_real_i_sib=bool(cfg.get("mask_real_i_sib", True)),
+            real_pos_sib_boost=float(cfg.get("real_pos_sib_boost", 0.25)),
         )
 
     raw_mod = RARSARPPTrainingModule(
@@ -2152,7 +2265,7 @@ def train_arpp(
         sid_table,
         sid_table_cpu,
         eos_id,
-        arpp_cfg,
+        cfg,
         self_teacher=self_teacher,
         use_bf16=use_bf16,
         world=world,
@@ -2202,7 +2315,6 @@ def train_arpp(
     cat_params = cat_decay + cat_nodecay
     optimizer = torch.optim.AdamW(param_groups, lr=lr, betas=(0.9, 0.999), eps=1e-8)
 
-    cat_items = catalog.load_catalog_items()
     cat_sampler = None
     if catalog_weight > 0.0 and len(cat_items) >= world:
         cat_sampler = CatalogBatchSampler(
@@ -2214,23 +2326,39 @@ def train_arpp(
             world=world,
             batch_size=min(per_device_catalog_batch, per_device_batch)
             if max_steps > 0
-            else per_device_catalog_batch,
+            else min(per_device_catalog_batch, 128),
             seed=seed + 41337,
         )
-    per_device_pseudo = (
-        min(max(1, pseudo_per_batch // world), per_device_batch)
-        if (pseudo_per_batch > 0 and self_teacher is not None and len(cat_items) > 0 and max_steps > 0)
-        else (
-            max(1, pseudo_per_batch // world)
-            if (pseudo_per_batch > 0 and self_teacher is not None and len(cat_items) > 0)
-            else 0
+
+    if pseudo_per_batch > 0 and (pseudo_records or (self_teacher is not None and cat_items)):
+        per_device_pseudo = max(1, pseudo_per_batch // world)
+        if max_steps > 0:
+            per_device_pseudo = min(per_device_pseudo, per_device_batch)
+        else:
+            per_device_pseudo = min(per_device_pseudo, max_per_dev_pseudo)
+    else:
+        per_device_pseudo = 0
+
+    pseudo_sampler = (
+        CachedRecordSampler(
+            pseudo_records,
+            rank=rank,
+            world=world,
+            per_device_batch=per_device_pseudo,
+            seed=seed + 307,
         )
+        if (pseudo_records and per_device_pseudo > 0)
+        else None
     )
 
     n_rec = len(records)
     micro_batch_global = per_device_batch * world
     steps_per_epoch_micro = max(1, math.ceil(n_rec / micro_batch_global))
-    steps_per_epoch = max(1, math.ceil(steps_per_epoch_micro / grad_accum))
+    if opt_steps_per_ep_cap > 0 and max_steps <= 0:
+        steps_per_epoch_micro = min(
+            steps_per_epoch_micro, opt_steps_per_ep_cap * eff_grad_accum
+        )
+    steps_per_epoch = max(1, math.ceil(steps_per_epoch_micro / eff_grad_accum))
     total_steps = max_steps if max_steps > 0 else max(1, steps_per_epoch * epochs)
     warmup_steps = int(total_steps * warmup_ratio)
 
@@ -2244,11 +2372,13 @@ def train_arpp(
             ),
             1.0,
         )
-        return min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * prog))
+        return min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (
+            1.0 + math.cos(math.pi * prog)
+        )
 
     ema = (
         ModelEMA(model, decay=ema_decay)
-        if (rank == 0 and ema_decay > 0.0 and max_steps <= 0)
+        if (rank == 0 and ema_decay > 0.0 and save_ema and max_steps <= 0)
         else None
     )
 
@@ -2290,9 +2420,12 @@ def train_arpp(
             base_i = micro_i * micro_batch_global + rank * per_device_batch
             batch_idx = perm[base_i : base_i + per_device_batch]
             real_recs = [records[i] for i in batch_idx]
-            pseudo_recs = _sample_catalog_pseudo_records(
-                cat_items, catalog.locale, per_device_pseudo, rng_aug
-            )
+            if pseudo_sampler is not None:
+                pseudo_recs = pseudo_sampler.next_batch()
+            else:
+                pseudo_recs = _sample_catalog_pseudo_records(
+                    cat_items, catalog.locale, per_device_pseudo, rng_aug
+                )
             batch_recs = real_recs + pseudo_recs
             q_weights = [real_weight] * len(real_recs) + [pseudo_w_now] * len(
                 pseudo_recs
@@ -2323,7 +2456,7 @@ def train_arpp(
                 dev,
             )
 
-            is_sync = ((micro_i + 1) % grad_accum == 0) or (
+            is_sync = ((micro_i + 1) % eff_grad_accum == 0) or (
                 micro_i + 1 == steps_per_epoch_micro
             )
 
@@ -2359,7 +2492,7 @@ def train_arpp(
                         batch_records=batch_recs,
                         query_weights=q_weights,
                     )
-                    (loss / float(grad_accum)).backward()
+                    (loss / float(eff_grad_accum)).backward()
 
             a_loss += comps["loss"]
             a_ctree += comps["ctree"]
@@ -2432,7 +2565,7 @@ def train_arpp(
             backup = ema.swap_in(model)
             checkpoint_selection = "final_ema"
         try:
-            final_dir = output / "final"
+            final_dir = stage_output / "final"
             final_dir.mkdir(parents=True, exist_ok=True)
             model.save_pretrained(str(final_dir))
             tokenizer.save_pretrained(str(final_dir))
@@ -2465,8 +2598,226 @@ def train_arpp(
             peak_gpu_bytes=torch.cuda.max_memory_allocated(dev) if not cpu else 0,
             torch=torch.__version__,
         )
-        write_json(output / "training.json", receipt)
+        write_json(stage_output / "training.json", receipt)
 
+    del optimizer, train_mod, raw_mod, self_teacher, model
+    if not cpu:
+        torch.cuda.empty_cache()
+    if world > 1:
+        dist.barrier()
+    return receipt
+
+
+def train_arpp(
+    directory,
+    index_path,
+    output,
+    settings,
+    *,
+    init_ckpt,
+    seed: int = 42,
+    device: str = "cuda:0",
+    max_steps: int = -1,
+    limit_queries: int = 0,
+):
+    """Train RARS-AR++ with optional self-distillation caching and deep grounding."""
+    from .train import _distributed_context, _seed_everything
+
+    rank, world, local_rank, dev = _distributed_context(device)
+    cpu = dev.type == "cpu"
+
+    if not cpu:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+
+    output = Path(output)
+    if rank == 0:
+        output = fresh_directory(output)
+    if world > 1:
+        dist.barrier()
+
+    _seed_everything(seed + rank)
+
+    catalog = Catalog(directory, index_path)
+    trie_index = CategoryTrieIndex(catalog)
+    arpp_cfg = _resolve_arpp_locale_cfg(dict(settings.get("rars_arpp") or {}), catalog.locale)
+    split = str(settings.get("split", "all"))
+    validation_fraction = float(settings.get("validation_fraction", 0.0))
+    use_bf16 = (not cpu) and bool(settings.get("bf16", True))
+
+    init_ckpt = Path(init_ckpt)
+    if not (init_ckpt / "config.json").is_file():
+        raise FileNotFoundError(
+            f"RARS-AR++ initialization checkpoint missing config.json: {init_ckpt}"
+        )
+
+    records = load_arpp_records(
+        catalog,
+        split=split,
+        validation_fraction=validation_fraction,
+        limit_queries=limit_queries,
+    )
+    cat_items = catalog.load_catalog_items()
+
+    rounds = int(arpp_cfg.get("self_distill_rounds", 0))
+    grounding_cfg = dict(arpp_cfg.get("grounding") or {})
+    use_grounding = bool(grounding_cfg.get("enabled", False))
+    keep_cache = bool(arpp_cfg.get("keep_cache", False))
+    cache_cfg = dict(arpp_cfg.get("self_cache") or {})
+
+    if rounds <= 0 and not use_grounding:
+        return _run_arpp_stage(
+            catalog,
+            trie_index,
+            records,
+            cat_items,
+            Path(index_path),
+            output,
+            settings,
+            arpp_cfg,
+            init_ckpt=init_ckpt,
+            ref_ckpt=init_ckpt,
+            pseudo_records=None,
+            seed=seed,
+            max_steps=max_steps,
+            rank=rank,
+            world=world,
+            local_rank=local_rank,
+            dev=dev,
+        )
+
+    tokenizer = _load_checkpoint_tokenizer(init_ckpt)
+    sid_table = build_sid_token_table(tokenizer, dev)
+    sid_table_cpu = sid_table.cpu().numpy()
+    eos_id = int(tokenizer.eos_token_id)
+    stages_dir = output / "stages"
+    created_caches: list[Path] = []
+
+    def _build_cache(ckpt_dir: Path, cache_name: str, n_q: int, c_seed: int) -> list[dict]:
+        eff_n = max(4, int(limit_queries)) if max_steps > 0 else int(n_q)
+        eff_beam = (
+            min(int(cache_cfg.get("beam_size", 48)), 4)
+            if (max_steps > 0 and cpu)
+            else int(cache_cfg.get("beam_size", 48))
+        )
+        c_model = _load_init_model(ckpt_dir, dev).eval()
+        c_path = build_self_distill_cache(
+            c_model,
+            tokenizer,
+            catalog,
+            trie_index,
+            sid_table,
+            eos_id,
+            records,
+            stages_dir / f"{cache_name}.pkl",
+            n_queries=eff_n,
+            k_lex=int(arpp_cfg.get("teacher_k_lex", 10)),
+            df_ratio=float(arpp_cfg.get("teacher_df_ratio", 0.04)),
+            comp_weight=float(arpp_cfg.get("teacher_comp_weight", 1.85)),
+            lexical_weight=float(arpp_cfg.get("teacher_lex_weight", 2.2)),
+            depth_weights=tuple(
+                cache_cfg.get("depth_weights", (0.8, 1.0, 1.4, 2.4))
+            ),
+            beam_size=eff_beam,
+            category_width=int(arpp_cfg.get("category_width", 3)),
+            batch_size=int(cache_cfg.get("batch_size", 96)),
+            top_k_keep=int(cache_cfg.get("top_k_keep", 24)),
+            score_temp=float(cache_cfg.get("score_temp", 1.0)),
+            use_bf16=use_bf16,
+            seed=c_seed,
+            rank=rank,
+            world=world,
+            device=dev,
+        )
+        del c_model
+        if not cpu:
+            torch.cuda.empty_cache()
+        created_caches.append(c_path)
+        with c_path.open("rb") as f:
+            return pickle.load(f)
+
+    teacher_ckpt = init_ckpt
+    if rounds >= 2:
+        r1_n = int(arpp_cfg.get("round1_cache_queries", 800000))
+        r1_recs = _build_cache(init_ckpt, "round1_self_cache", r1_n, seed + 101)
+        r1_cfg = dict(arpp_cfg)
+        r1_overrides = dict(arpp_cfg.get("round1_overrides") or {})
+        r1_cfg.update(r1_overrides)
+        r1_out = stages_dir / "round1_teacher"
+        _run_arpp_stage(
+            catalog,
+            trie_index,
+            records,
+            cat_items,
+            Path(index_path),
+            r1_out,
+            settings,
+            r1_cfg,
+            init_ckpt=init_ckpt,
+            ref_ckpt=init_ckpt,
+            pseudo_records=r1_recs,
+            seed=seed + 11,
+            max_steps=max_steps,
+            rank=rank,
+            world=world,
+            local_rank=local_rank,
+            dev=dev,
+        )
+        teacher_ckpt = r1_out / "final"
+        del r1_recs
+
+    final_n = int(arpp_cfg.get("cache_queries", 1200000))
+    pseudo_recs = _build_cache(teacher_ckpt, "self_distill_cache", final_n, seed + 202)
+
+    stage_init_ckpt = init_ckpt
+    if use_grounding:
+        stage_init_ckpt = run_deep_grounding(
+            catalog,
+            init_ckpt,
+            tokenizer,
+            pseudo_recs,
+            records,
+            stages_dir,
+            grounding_cfg,
+            sid_table=sid_table,
+            sid_table_cpu=sid_table_cpu,
+            eos_id=eos_id,
+            seed=seed,
+            use_bf16=use_bf16,
+            max_steps=max_steps,
+            rank=rank,
+            world=world,
+            local_rank=local_rank,
+            device=dev,
+        )
+
+    receipt = _run_arpp_stage(
+        catalog,
+        trie_index,
+        records,
+        cat_items,
+        Path(index_path),
+        output,
+        settings,
+        arpp_cfg,
+        init_ckpt=stage_init_ckpt,
+        ref_ckpt=teacher_ckpt,
+        pseudo_records=pseudo_recs,
+        seed=seed,
+        max_steps=max_steps,
+        rank=rank,
+        world=world,
+        local_rank=local_rank,
+        dev=dev,
+    )
+
+    if rank == 0 and not keep_cache:
+        for cp in created_caches:
+            try:
+                if cp.is_file():
+                    cp.unlink()
+            except OSError:
+                pass
     if world > 1:
         dist.barrier()
     return receipt

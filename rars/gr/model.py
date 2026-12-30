@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoConfig
+from transformers import AutoConfig, AutoModel, MT5EncoderModel, T5EncoderModel
 
 from .backbone import (
     LatentMT5,
@@ -390,16 +390,89 @@ def model_class(config):
     return RARST5 if config.model_type == "t5" else RARSMT5
 
 
-def load_pretrained(source, tokenizer, catalog, settings):
+def _load_encoder_init_weights(model, encoder_init_source: str) -> int:
+    """Initialize encoder and shared token embeddings from a retrieval-pretrained checkpoint."""
+    if model.config.model_type == "t5":
+        enc_cls = T5EncoderModel
+    elif model.config.model_type == "mt5":
+        enc_cls = MT5EncoderModel
+    else:
+        enc_cls = AutoModel
+    enc_model = enc_cls.from_pretrained(str(encoder_init_source))
+    enc_sd = enc_model.state_dict()
+    named_p = dict(model.named_parameters())
+    loaded = 0
+    with torch.no_grad():
+        emb_tensor = enc_sd.get("encoder.embed_tokens.weight")
+        if emb_tensor is None:
+            emb_tensor = enc_sd.get("shared.weight")
+        if emb_tensor is not None:
+            n_tok = min(model.shared.weight.shape[0], emb_tensor.shape[0])
+            model.shared.weight[:n_tok].copy_(
+                emb_tensor[:n_tok].to(
+                    device=model.shared.weight.device, dtype=model.shared.weight.dtype
+                )
+            )
+            loaded += 1
+        for key, value in enc_sd.items():
+            if key in ("shared.weight", "encoder.embed_tokens.weight"):
+                continue
+            target_key = key if key.startswith("encoder.") else f"encoder.{key}"
+            if target_key in named_p and named_p[target_key].shape == value.shape:
+                named_p[target_key].copy_(
+                    value.to(
+                        device=named_p[target_key].device,
+                        dtype=named_p[target_key].dtype,
+                    )
+                )
+                loaded += 1
+    del enc_model
+    return loaded
+
+
+def _set_module_dropout(module: nn.Module, rate: float) -> None:
+    if rate < 0.0:
+        return
+    for sub in module.modules():
+        if isinstance(sub, nn.Dropout):
+            sub.p = float(rate)
+
+
+def load_pretrained(
+    source,
+    tokenizer,
+    catalog,
+    settings,
+    *,
+    encoder_init_source=None,
+):
     config = configure(
         AutoConfig.from_pretrained(source), catalog.category_sizes, settings
     )
     config.rars_category_children = catalog.category_children()
     model = model_class(config).from_pretrained(source, config=config)
+    if encoder_init_source:
+        _load_encoder_init_weights(model, str(encoder_init_source))
     orig_vocab = model.shared.num_embeddings
     model.resize_token_embeddings(len(tokenizer), mean_resizing=False)
     model.encoder.set_input_embeddings(model.shared)
     model.decoder.set_input_embeddings(model.shared)
+
+    untie_map = settings.get("untie_lm_head_by_locale") or {}
+    untie_lm_head = bool(
+        untie_map.get(catalog.locale, settings.get("untie_lm_head", False))
+    )
+    if untie_lm_head and bool(model.config.tie_word_embeddings):
+        scale = float(model.model_dim) ** -0.5
+        with torch.no_grad():
+            new_w = (
+                model.shared.weight.detach().float() * scale
+            ).to(model.shared.weight.dtype).clone()
+        model.config.tie_word_embeddings = False
+        model.lm_head.weight = nn.Parameter(new_w)
+        model.encoder.set_input_embeddings(model.shared)
+        model.decoder.set_input_embeddings(model.shared)
+
     if (
         config.model_type == "mt5"
         and model.shared.weight.data_ptr() == model.lm_head.weight.data_ptr()
@@ -427,6 +500,16 @@ def load_pretrained(source, tokenizer, catalog, settings):
             model.tie_weights()
     model.encoder.set_input_embeddings(model.shared)
     model.decoder.set_input_embeddings(model.shared)
+
+    enc_drop_map = settings.get("enc_dropout_by_locale") or {}
+    dec_drop_map = settings.get("dec_dropout_by_locale") or {}
+    cat_drop_map = settings.get("cat_dropout_by_locale") or {}
+    enc_drop = float(enc_drop_map.get(catalog.locale, settings.get("enc_dropout", -1.0)))
+    dec_drop = float(dec_drop_map.get(catalog.locale, settings.get("dec_dropout", -1.0)))
+    cat_drop = float(cat_drop_map.get(catalog.locale, settings.get("cat_dropout", -1.0)))
+    _set_module_dropout(model.encoder, enc_drop)
+    _set_module_dropout(model.decoder, dec_drop)
+    _set_module_dropout(model.category_heads, cat_drop)
     return model
 
 
